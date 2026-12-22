@@ -1,0 +1,33 @@
+# Render blueprint for AfriTech Academy.
+# NOTE: SQLite + local uploads need a persistent disk (paid instance).
+# Without a disk, data resets on every deploy/restart. For scale-out,
+# migrate to Postgres + cloud object storage (S3/R2) - see .env.example.
+services:
+  - type: web
+    name: afritech-academy
+    runtime: node
+    plan: starter
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_PATH
+        value: /var/data/afritech.db
+      - key: UPLOAD_DIR
+        value: /var/data/uploads
+      - key: APP_BASE_URL
+        sync: false # e.g. https://afritech-academy.onrender.com
+      - key: PESAPAL_CONSUMER_KEY
+        sync: false
+      - key: PESAPAL_CONSUMER_SECRET
+        sync: false
+      - key: PESAPAL_BASE_URL
+        value: https://pay.pesapal.com/v3
+      - key: PESAPAL_IPN_ID
+        sync: false
+    disk:
+      name: afritech-data
+      mountPath: /var/data
+      sizeGB: 1
