@@ -179,6 +179,22 @@ offline.
 > confirm endpoint once real credentials exist — keep it that way, and
 > always set `NODE_ENV=production` on the live deployment.
 
+## GitHub Pages (static demo)
+
+GitHub Pages cannot run the Express backend, so the Pages site
+(`https://isaacnyongesa459-jpg.github.io/afritech-academy/`) serves the
+root `index.html`, which loads the same SPA from `public/`. When the SPA
+finds `/api/*` unreachable it switches to a clearly banner-labelled
+**demo mode**: the catalogue comes from `public/demo-data.json`
+(generated from the seed with `npm run export-demo` — re-run it after
+changing `db/seed.js`), and accounts, progress, wishlist, sandbox
+checkout and certificates live in the browser's localStorage only.
+Demo logins: `student@afritech.academy / Student123!`,
+`instructor@afritech.academy / Instructor123!`,
+`admin@afritech.academy / Admin123!`. No real money, accounts or
+certificates are involved; the Render deployment above is the real
+platform, and there the API answers first so demo mode never activates.
+
 ## Deployment (Render)
 
 A `render.yaml` blueprint is included:

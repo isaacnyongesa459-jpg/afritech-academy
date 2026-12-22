@@ -5,14 +5,475 @@ const app=$("#app");
 let currentUser=null;
 const esc=v=>String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const money=n=>Number(n)===0?"Free":"KES "+Number(n||0).toLocaleString("en-KE");
-const pct=n=>Math.max(0,Math.min(100,Math.round(Number(n)||0)));
+const pct=n=>Math.max(0,Math.min(100,Math.round(Number(n&&typeof n==="object"?n.percent:n)||0)));
 const fmtDate=v=>v?new Date(v).toLocaleDateString("en-KE",{year:"numeric",month:"short",day:"numeric"}):"—";
+/* ---------- DEMO MODE (GitHub Pages / static hosting) ----------
+   The full platform runs on the Express server (Render). GitHub Pages is
+   static-only and cannot run that backend, so when /api/* is unreachable
+   (network failure, 404/405, non-JSON — and no real API call has ever
+   succeeded) the SPA transparently falls back to a local demo:
+   catalogue from demo-data.json (exported from db/seed.js), accounts,
+   enrolments, progress, quiz scores, wishlist, sandbox checkout and
+   certificates in localStorage. Nothing leaves the browser, no real
+   money or accounts are involved, and a banner says so. On the server
+   deployment the real API answers first and demo mode never activates. */
+let demoMode=false, apiAlive=false, demoDataPromise=null;
+const DEMO_KEY="afritech-demo-v1";
+const DEMO_ACCOUNTS=[
+  {id:1,name:"Demo Admin",email:"admin@afritech.academy",password:"Admin123!",role:"admin"},
+  {id:2,name:"Demo Instructor",email:"instructor@afritech.academy",password:"Instructor123!",role:"instructor"},
+  {id:3,name:"Demo Student",email:"student@afritech.academy",password:"Student123!",role:"student"}];
+function demoState(){
+  try{const s=JSON.parse(localStorage.getItem(DEMO_KEY));if(s&&typeof s==="object")return Object.assign(demoBlank(),s);}catch(e){}
+  return demoBlank();
+}
+function demoBlank(){return{users:[],session:null,roleOverrides:{},nameOverrides:{},passOverrides:{},
+  enrollments:{},progress:{},wishlist:{},transactions:[],submissions:[],quizAttempts:[],
+  certificates:[],notifications:{},announcements:[],contact:[],resets:{},
+  coursePatch:{},addedCourses:[],deletedCourseIds:[],addedModules:[],addedLessons:[],
+  lessonPatch:{},deletedLessonIds:[]};}
+function demoSave(s){try{localStorage.setItem(DEMO_KEY,JSON.stringify(s));}catch(e){}}
+function activateDemo(){
+  if(demoMode)return;demoMode=true;
+  const b=document.createElement("div");b.className="demo-banner";b.setAttribute("role","note");
+  b.innerHTML="🎓 <strong>Demo mode on GitHub Pages</strong> — explore the full catalogue and learning flow in your browser (data stays on this device, checkout is a sandbox). The full platform with real accounts and payments runs on the server deployment.";
+  const header=document.querySelector(".site-header");
+  if(header)header.after(b);else document.body.prepend(b);
+}
+function demoBase(){
+  const tag=document.querySelector('script[src$="app.js"]');
+  const src=tag?tag.getAttribute("src"):"app.js";
+  return src.slice(0,src.length-"app.js".length);
+}
+function loadDemoData(){
+  if(!demoDataPromise)demoDataPromise=fetch(demoBase()+"demo-data.json")
+    .then(r=>{if(!r.ok)throw new Error("demo-data.json "+r.status);return r.json();});
+  return demoDataPromise;
+}
+const demoErr=(msg,status=400)=>{const e=new Error(msg);e.status=status;return e;};
+async function demoHash(pw){
+  try{const buf=await crypto.subtle.digest("SHA-256",new TextEncoder().encode("afritech-demo:"+pw));
+    return [...new Uint8Array(buf)].map(x=>x.toString(16).padStart(2,"0")).join("");}
+  catch(e){let h=0;for(const c of String(pw))h=(h*31+c.charCodeAt(0))|0;return "h"+h;}
+}
+function demoUserRecord(state,email){
+  email=String(email||"").toLowerCase();
+  const seed=DEMO_ACCOUNTS.find(u=>u.email===email);
+  const reg=state.users.find(u=>u.email===email);
+  const base=reg||seed;if(!base)return null;
+  return{id:base.id,name:state.nameOverrides[email]||base.name,email,
+    role:state.roleOverrides[email]||base.role||"student",seeded:!!seed&&!reg};
+}
+const demoPublic=u=>u?{id:u.id,name:u.name,email:u.email,role:u.role}:null;
+function demoCourses(state,data){
+  const deleted=new Set(state.deletedCourseIds.map(String));
+  const deletedLessons=new Set(state.deletedLessonIds.map(String));
+  const build=c=>{
+    const patch=state.coursePatch[c.id]||{};
+    const modules=(c.modules||[]).map(m=>({id:m.id,title:m.title,
+      lessons:(m.lessons||[]).filter(l=>!deletedLessons.has(String(l.id)))
+        .map(l=>({...l,...(state.lessonPatch[l.id]||{})}))
+        .concat(state.addedLessons.filter(l=>String(l.moduleId)===String(m.id))
+          .filter(l=>!deletedLessons.has(String(l.id))))}))
+      .concat(state.addedModules.filter(m=>String(m.courseId)===String(c.id))
+        .map(m=>({id:m.id,title:m.title,lessons:state.addedLessons.filter(l=>String(l.moduleId)===String(m.id))})));
+    return{...c,...patch,modules};
+  };
+  return data.courses.filter(c=>!deleted.has(String(c.id))).map(build)
+    .concat(state.addedCourses.filter(c=>!deleted.has(String(c.id))).map(build));
+}
+const demoSummary=c=>({id:c.id,slug:c.slug,title:c.title,category:c.category,level:c.level,
+  description:c.description,priceKes:c.priceKes,durationHours:c.durationHours,
+  thumbnailHue:c.thumbnailHue,sample:!!c.sample,
+  lessonCount:(c.modules||[]).reduce((n,m)=>n+(m.lessons||[]).length,0),
+  moduleCount:(c.modules||[]).length});
+const demoLessons=c=>(c.modules||[]).flatMap(m=>(m.lessons||[]).map(l=>({...l,moduleTitle:m.title,courseId:c.id,courseSlug:c.slug,courseTitle:c.title})));
+const demoEnrolled=(state,email,courseId)=>(state.enrollments[email]||[]).map(String).includes(String(courseId));
+function demoProgress(state,email,course){
+  const lessons=demoLessons(course);const done=state.progress[email]||{};
+  const completed=lessons.filter(l=>done[l.id]).length;
+  return{completedLessons:completed,totalLessons:lessons.length,
+    percent:lessons.length?Math.round(completed/lessons.length*100):0};
+}
+function demoNotify(state,email,title,body){
+  (state.notifications[email]=state.notifications[email]||[]).unshift(
+    {id:Date.now()+Math.random(),title,body:body||"",createdAt:new Date().toISOString()});
+}
+async function demoApi(path,opts={}){
+  activateDemo();
+  const data=await loadDemoData();
+  const state=demoState();
+  const method=(opts.method||"GET").toUpperCase();
+  const body=typeof opts.body==="string"?JSON.parse(opts.body||"{}"):(opts.body||{});
+  const [rawPath,qs]=String(path).split("?");const query=new URLSearchParams(qs||"");
+  const seg=rawPath.split("/").filter(Boolean).map(decodeURIComponent); // ["api",...]
+  const me=state.session?demoUserRecord(state,state.session):null;
+  const courses=demoCourses(state,data);
+  const bySlug=s=>courses.find(c=>c.slug===s);
+  const byId=id=>courses.find(c=>String(c.id)===String(id));
+  const needAuth=()=>{if(!me)throw demoErr("Login required",401);return me;};
+  const needRole=(...roles)=>{const u=needAuth();if(!roles.includes(u.role))throw demoErr("Forbidden — demo "+roles.join("/")+" only",403);return u;};
+  const canAccess=(course,lesson)=>!!lesson.free||(me&&(me.role==="admin"||demoEnrolled(state,me.email,course.id)));
+  const courseAccess=slug=>{const u=needAuth();const c=bySlug(slug);
+    if(!c)throw demoErr("Course not found",404);
+    if(u.role!=="admin"&&u.role!=="instructor"&&!demoEnrolled(state,u.email,c.id))
+      throw demoErr("Enrol in this course to access this.",403);
+    return c;};
+  const save=()=>demoSave(state);
+  const route=seg.slice(1).join("/");
+
+  /* auth */
+  if(route==="auth/me")return{user:demoPublic(me)};
+  if(route==="auth/register"&&method==="POST"){
+    const name=String(body.name||"").trim(),email=String(body.email||"").trim().toLowerCase(),pw=String(body.password||"");
+    if(name.length<2)throw demoErr("Name is required");
+    if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))throw demoErr("Valid email is required");
+    if(pw.length<8)throw demoErr("Password must be at least 8 characters");
+    if(demoUserRecord(state,email))throw demoErr("Email already registered",409);
+    const user={id:1000+state.users.length+1,name,email,role:"student",passHash:await demoHash(pw)};
+    state.users.push(user);state.session=email;
+    demoNotify(state,email,"Welcome to AfriTech Academy (demo)","Start with a free preview lesson in any course.");
+    save();return{user:demoPublic(demoUserRecord(state,email))};
+  }
+  if(route==="auth/login"&&method==="POST"){
+    const email=String(body.email||"").trim().toLowerCase(),pw=String(body.password||"");
+    const rec=demoUserRecord(state,email);let ok=false;
+    if(rec){
+      const override=state.passOverrides[email];
+      const reg=state.users.find(u=>u.email===email);
+      const seed=DEMO_ACCOUNTS.find(u=>u.email===email);
+      if(override)ok=(await demoHash(pw))===override;
+      else if(reg)ok=(await demoHash(pw))===reg.passHash;
+      else if(seed)ok=pw===seed.password;
+    }
+    if(!ok)throw demoErr("Invalid email or password",401);
+    state.session=email;save();return{user:demoPublic(rec)};
+  }
+  if(route==="auth/logout"){state.session=null;save();return{ok:true};}
+  if(route==="auth/forgot"&&method==="POST"){
+    const email=String(body.email||"").trim().toLowerCase();
+    const out={message:"If that email is registered, a password reset link has been sent. (Demo: the link is shown here.)"};
+    if(demoUserRecord(state,email)){const token="demo-"+Math.random().toString(36).slice(2,12);
+      state.resets[token]=email;out.resetToken=token;save();}
+    return out;
+  }
+  if(route==="auth/reset"&&method==="POST"){
+    const email=state.resets[body.token];
+    if(!email)throw demoErr("Invalid or expired reset token");
+    if(String(body.password||"").length<8)throw demoErr("Password must be at least 8 characters");
+    state.passOverrides[email]=await demoHash(String(body.password));
+    delete state.resets[body.token];save();
+    return{ok:true,message:"Password updated. Please log in."};
+  }
+  if(route==="auth/profile"&&method==="PUT"){
+    const u=needAuth();const name=String(body.name||"").trim();
+    if(name.length<2)throw demoErr("Name is required");
+    state.nameOverrides[u.email]=name;save();
+    return{user:demoPublic(demoUserRecord(state,u.email))};
+  }
+  if(route==="auth/password"&&method==="PUT"){
+    const u=needAuth();
+    // verify current via login rules
+    const email=u.email,pw=String(body.currentPassword||"");
+    const override=state.passOverrides[email],reg=state.users.find(x=>x.email===email),
+      seed=DEMO_ACCOUNTS.find(x=>x.email===email);
+    const ok=override?(await demoHash(pw))===override:reg?(await demoHash(pw))===reg.passHash:seed&&pw===seed.password;
+    if(!ok)throw demoErr("Current password is incorrect",401);
+    if(String(body.newPassword||"").length<8)throw demoErr("New password must be at least 8 characters");
+    state.passOverrides[email]=await demoHash(String(body.newPassword));save();return{ok:true};
+  }
+
+  /* public catalogue */
+  if(route==="courses"&&method==="GET"){
+    let list=courses.filter(c=>c.published!==false);
+    const search=(query.get("search")||"").toLowerCase(),cat=query.get("category")||"",lvl=query.get("level")||"";
+    if(search)list=list.filter(c=>(c.title+" "+c.description+" "+c.category).toLowerCase().includes(search));
+    if(cat)list=list.filter(c=>c.category.toLowerCase()===cat.toLowerCase());
+    if(lvl)list=list.filter(c=>c.level.toLowerCase()===lvl.toLowerCase());
+    return{courses:list.map(demoSummary)};
+  }
+  if(route==="categories"){
+    const counts={};courses.forEach(c=>counts[c.category]=(counts[c.category]||0)+1);
+    return{categories:Object.keys(counts).sort().map(name=>({name,count:counts[name]}))};
+  }
+  if(route==="announcements")return{announcements:[...state.announcements,...(data.announcements||[])]};
+  if(route==="contact"&&method==="POST"){
+    if(!body.name||!body.email||!body.message)throw demoErr("Name, valid email and message are required");
+    state.contact.push({name:body.name,email:body.email,message:body.message,createdAt:new Date().toISOString()});
+    save();return{ok:true,message:"Thanks — message saved in demo mode. On the live platform this reaches the academy team."};
+  }
+  if(seg[1]==="certificates"&&seg[2]==="verify"){
+    const cert=state.certificates.find(c=>c.certId===seg[3]);
+    if(!cert)return{valid:false};
+    return{valid:true,certificate:{certId:cert.certId,studentName:cert.studentName,
+      courseTitle:cert.courseTitle,completedAt:cert.completedAt}};
+  }
+  if(seg[1]==="courses"&&seg[2]&&seg.length===3){
+    const c=bySlug(seg[2]);if(!c)throw demoErr("Course not found",404);
+    const enrolled=me?demoEnrolled(state,me.email,c.id):false;
+    return{course:{...demoSummary(c),objectives:c.objectives||[],prerequisites:c.prerequisites||[],
+      modules:(c.modules||[]).map(m=>({id:m.id,title:m.title,lessons:(m.lessons||[]).map(l=>({
+        id:l.id,title:l.title,durationMin:l.durationMin,free:!!l.free,
+        locked:!canAccess(c,l),hasVideo:!!l.videoUrl}))}))},
+      enrolled,progress:me?demoProgress(state,me.email,c).percent:0};
+  }
+  if(seg[1]==="lessons"&&seg[2]&&seg.length===3){
+    for(const c of courses){const l=demoLessons(c).find(x=>String(x.id)===String(seg[2]));
+      if(l){if(!canAccess(c,l))throw demoErr("This lesson is locked. Purchase the course to continue.",403);
+        return{lesson:{id:l.id,title:l.title,content:l.content,videoUrl:l.videoUrl||null,resources:[],
+          moduleTitle:l.moduleTitle,courseSlug:c.slug,durationMin:l.durationMin,free:!!l.free}};}}
+    throw demoErr("Lesson not found",404);
+  }
+
+  /* learning */
+  if(route==="progress"&&method==="POST"){
+    const u=needAuth();
+    for(const c of courses){const l=demoLessons(c).find(x=>String(x.id)===String(body.lessonId));
+      if(l){if(!canAccess(c,l))throw demoErr("Locked",403);
+        (state.progress[u.email]=state.progress[u.email]||{})[l.id]=!!body.completed;
+        if(!body.completed)delete state.progress[u.email][l.id];
+        save();return{progress:demoProgress(state,u.email,c)};}}
+    throw demoErr("Lesson not found",404);
+  }
+  if(route==="dashboard"){
+    const u=needAuth();
+    const enrolled=(state.enrollments[u.email]||[]).map(id=>byId(id)).filter(Boolean).map(c=>{
+      const lessons=demoLessons(c),done=state.progress[u.email]||{};
+      const next=lessons.find(l=>!done[l.id])||lessons[lessons.length-1];
+      return{course:demoSummary(c),progress:demoProgress(state,u.email,c).percent,
+        lastLessonId:next?next.id:null};});
+    const certs=state.certificates.filter(c=>c.userEmail===u.email);
+    return{enrolled,
+      wishlist:(state.wishlist[u.email]||[]).map(id=>byId(id)).filter(Boolean).map(demoSummary),
+      certificates:certs,notifications:state.notifications[u.email]||[],
+      stats:{enrolledCount:enrolled.length,
+        completedCount:enrolled.filter(e=>e.progress>=100).length,
+        certificatesCount:certs.length,
+        lessonsCompleted:Object.keys(state.progress[u.email]||{}).length}};
+  }
+  if(route==="wishlist"&&method==="POST"){
+    const u=needAuth();const c=byId(body.courseId);if(!c)throw demoErr("Course not found",404);
+    const list=state.wishlist[u.email]=state.wishlist[u.email]||[];
+    const i=list.map(String).indexOf(String(c.id));
+    if(i>=0)list.splice(i,1);else list.push(c.id);
+    save();return{wishlisted:i<0,message:i<0?"Added to your wishlist.":"Removed from your wishlist."};
+  }
+  if(seg[1]==="courses"&&seg[3]==="quiz"&&method==="GET"){
+    const c=courseAccess(seg[2]);
+    if(!c.quiz)throw demoErr("No quiz for this course",404);
+    return{quiz:{title:c.quiz.title,questions:c.quiz.questions.map(q=>({id:q.id,question:q.question,options:q.options}))}};
+  }
+  if(seg[1]==="courses"&&seg[3]==="quiz"&&seg[4]==="submit"){
+    const u=needAuth();const c=courseAccess(seg[2]);
+    if(!c.quiz)throw demoErr("No quiz for this course",404);
+    const answers=body.answers||{};let score=0;
+    c.quiz.questions.forEach((q,i)=>{
+      const a=Array.isArray(answers)?answers[i]:answers[q.id];
+      if(Number(a)===q.answerIndex)score++;});
+    const total=c.quiz.questions.length;
+    const passed=total>0&&(score/total*100)>=(c.quiz.passPercent||60);
+    state.quizAttempts.push({email:u.email,courseId:c.id,score,total,passed,createdAt:new Date().toISOString()});
+    save();return{score,total,passed,message:passed?"Quiz passed — hongera!":"Not yet — review the lessons and try again."};
+  }
+  if(seg[1]==="courses"&&seg[3]==="project"){
+    const c=courseAccess(seg[2]);
+    if(!c.project)throw demoErr("No project for this course",404);
+    return{project:c.project};
+  }
+  if(route==="submissions"&&method==="POST"){
+    const u=needAuth();const c=byId(body.courseId);if(!c)throw demoErr("Course not found",404);
+    if(u.role==="student"&&!demoEnrolled(state,u.email,c.id))throw demoErr("Enrol in this course to submit a project.",403);
+    if(!String(body.link||"").trim()&&!String(body.text||"").trim())throw demoErr("Provide a project link and/or description");
+    const sub={id:Date.now(),email:u.email,studentName:u.name,courseId:c.id,courseSlug:c.slug,
+      courseTitle:c.title,link:String(body.link||""),text:String(body.text||""),
+      feedback:"",grade:"",createdAt:new Date().toISOString()};
+    state.submissions.unshift(sub);save();return{submission:sub};
+  }
+  if(route==="submissions/mine"){
+    const u=needAuth();
+    return{submissions:state.submissions.filter(s=>s.email===u.email)};
+  }
+  if(seg[1]==="courses"&&seg[3]==="complete-check"){
+    const u=needAuth();const c=courseAccess(seg[2]);
+    const progress=demoProgress(state,u.email,c);
+    const quizPassed=!c.quiz||state.quizAttempts.some(a=>a.email===u.email&&String(a.courseId)===String(c.id)&&a.passed);
+    if(!(progress.totalLessons>0&&progress.percent===100&&quizPassed))
+      return{completed:false,progress,quizPassed,
+        message:progress.percent<100?"Finish all lessons first ("+progress.percent+"% done).":"Pass the quiz to complete this course."};
+    let cert=state.certificates.find(x=>x.userEmail===u.email&&String(x.courseId)===String(c.id));
+    if(!cert){
+      const certId="AFR-DEMO-"+Math.random().toString(16).slice(2,8).toUpperCase();
+      cert={id:certId,certId,courseId:c.id,courseTitle:c.title,studentName:u.name,
+        userEmail:u.email,completedAt:new Date().toISOString(),issuedAt:new Date().toISOString()};
+      state.certificates.unshift(cert);
+      demoNotify(state,u.email,"Certificate earned (demo)","You completed "+c.title+". Certificate "+certId+".");
+      save();
+    }
+    return{completed:true,progress,quizPassed,certificate:cert};
+  }
+  if(route==="certificates/mine"){
+    const u=needAuth();
+    return{certificates:state.certificates.filter(c=>c.userEmail===u.email)};
+  }
+
+  /* payments (sandbox demo only) */
+  if(route==="payments/checkout"&&method==="POST"){
+    const u=needAuth();const c=byId(body.courseId);if(!c)throw demoErr("Course not found",404);
+    if(demoEnrolled(state,u.email,c.id))throw demoErr("Already enrolled in this course",409);
+    const reference="DEMO-"+Date.now().toString(36).toUpperCase()+"-"+Math.random().toString(16).slice(2,6).toUpperCase();
+    if(Number(c.priceKes)===0){
+      (state.enrollments[u.email]=state.enrollments[u.email]||[]).push(c.id);
+      demoNotify(state,u.email,"Course unlocked (demo)",c.title+" is now in your dashboard.");
+      save();return{mode:"free",reference,enrolled:true,message:"Free course — enrolled (demo)."};
+    }
+    state.transactions.unshift({id:Date.now(),reference,email:u.email,userName:u.name,
+      courseId:c.id,courseTitle:c.title,amount:c.priceKes,amountKes:c.priceKes,currency:"KES",
+      status:"pending",mode:"sandbox",createdAt:new Date().toISOString()});
+    save();
+    return{mode:"sandbox",reference,
+      message:"Demo checkout on GitHub Pages — no real payment. Confirm to simulate a verified payment."};
+  }
+  if(route==="payments/sandbox/confirm"&&method==="POST"){
+    const u=needAuth();
+    const txn=state.transactions.find(t=>t.reference===body.reference&&t.email===u.email);
+    if(!txn)throw demoErr("Transaction not found",404);
+    if(txn.status==="pending"){
+      txn.status=body.outcome==="success"?"completed":"failed";
+      if(txn.status==="completed"){
+        const list=state.enrollments[u.email]=state.enrollments[u.email]||[];
+        if(!list.map(String).includes(String(txn.courseId)))list.push(txn.courseId);
+        demoNotify(state,u.email,"Course unlocked (demo)",txn.courseTitle+" is now in your dashboard.");
+      }
+      save();
+    }
+    return{reference:txn.reference,status:txn.status,
+      enrolled:txn.status==="completed",
+      message:txn.status==="completed"?"Demo payment confirmed — course unlocked.":"Demo payment failed."};
+  }
+  if(route==="payments/mine"){
+    const u=needAuth();
+    const mine=state.transactions.filter(t=>t.email===u.email);
+    return{transactions:mine,payments:mine};
+  }
+
+  /* admin / instructor (local demo) */
+  if(route==="admin/stats"){needRole("admin");
+    return{stats:{users:DEMO_ACCOUNTS.length+state.users.length,courses:courses.length,
+      enrollments:Object.values(state.enrollments).reduce((n,l)=>n+l.length,0),
+      revenueKes:state.transactions.filter(t=>t.status==="completed").reduce((n,t)=>n+Number(t.amount||0),0),
+      certificates:state.certificates.length,transactions:state.transactions.length}};}
+  if(route==="admin/courses"&&method==="GET"){needRole("admin");
+    return{courses:courses.map(c=>({...demoSummary(c),objectives:c.objectives||[],prerequisites:c.prerequisites||[],published:c.published!==false}))};}
+  if(route==="admin/courses"&&method==="POST"){needRole("admin");
+    const title=String(body.title||"").trim();if(title.length<3)throw demoErr("Course title is required");
+    const slugBase=title.toLowerCase().replace(/[^a-z0-9]+/g,"-").replace(/^-|-$/g,"")||"course";
+    let slug=slugBase,n=2;while(bySlug(slug))slug=slugBase+"-"+(n++);
+    const course={id:Date.now(),slug,title,category:body.category||"General",level:body.level||"Beginner",
+      description:body.description||"",objectives:body.objectives||[],prerequisites:[body.prerequisites||""].filter(Boolean),
+      priceKes:Math.max(0,Number(body.priceKes)||0),durationHours:Number(body.durationHours)||0,
+      thumbnailHue:Number(body.thumbnailHue)||160,sample:false,published:true,modules:[],quiz:null,project:null};
+    state.addedCourses.push(course);save();return{course:demoSummary(course)};}
+  if(seg[1]==="admin"&&seg[2]==="courses"&&seg[3]&&seg.length===4&&(method==="PUT"||method==="DELETE")){
+    needRole("admin");const c=byId(seg[3]);if(!c)throw demoErr("Course not found",404);
+    if(method==="DELETE"){state.deletedCourseIds.push(c.id);save();return{ok:true,message:"Course deleted (demo)."};}
+    const patch={...(state.coursePatch[c.id]||{})};
+    ["title","category","level","description"].forEach(k=>{if(body[k]!==undefined)patch[k]=String(body[k]);});
+    if(body.priceKes!==undefined)patch.priceKes=Math.max(0,Number(body.priceKes)||0);
+    if(body.durationHours!==undefined)patch.durationHours=Number(body.durationHours)||0;
+    if(body.thumbnailHue!==undefined)patch.thumbnailHue=Number(body.thumbnailHue)||160;
+    if(body.objectives!==undefined)patch.objectives=body.objectives;
+    if(body.prerequisites!==undefined)patch.prerequisites=[body.prerequisites].flat().filter(Boolean);
+    state.coursePatch[c.id]=patch;save();return{course:demoSummary(byId(c.id))};
+  }
+  if(seg[1]==="admin"&&seg[2]==="courses"&&seg[4]==="modules"&&method==="POST"){
+    needRole("admin");const c=byId(seg[3]);if(!c)throw demoErr("Course not found",404);
+    const mod={id:Date.now(),courseId:c.id,title:String(body.title||"Module")};
+    state.addedModules.push(mod);save();return{module:mod};
+  }
+  if(seg[1]==="admin"&&seg[2]==="modules"&&seg[4]==="lessons"&&method==="POST"){
+    needRole("admin");
+    const lesson={id:Date.now(),moduleId:isNaN(Number(seg[3]))?seg[3]:Number(seg[3]),
+      title:String(body.title||"Lesson"),content:String(body.content||""),
+      videoUrl:body.videoUrl||null,durationMin:Number(body.durationMin)||10,free:false};
+    state.addedLessons.push(lesson);save();return{lesson};
+  }
+  if(seg[1]==="admin"&&seg[2]==="lessons"&&seg[3]&&(method==="PUT"||method==="DELETE")){
+    needRole("admin");
+    if(method==="DELETE"){state.deletedLessonIds.push(isNaN(Number(seg[3]))?seg[3]:Number(seg[3]));save();return{ok:true};}
+    const patch={...(state.lessonPatch[seg[3]]||{})};
+    if(body.title)patch.title=String(body.title);
+    if(body.content!==undefined)patch.content=String(body.content);
+    if(body.videoUrl!==undefined)patch.videoUrl=body.videoUrl||null;
+    if(body.durationMin!==undefined)patch.durationMin=Number(body.durationMin)||10;
+    state.lessonPatch[seg[3]]=patch;save();return{ok:true,message:"Lesson updated (demo)."};
+  }
+  if(route==="admin/users"){needRole("admin");
+    const emails=[...DEMO_ACCOUNTS.map(u=>u.email),...state.users.map(u=>u.email)];
+    return{users:emails.map(e=>demoPublic(demoUserRecord(state,e)))};}
+  if(seg[1]==="admin"&&seg[2]==="users"&&method==="PUT"){needRole("admin");
+    const emails=[...DEMO_ACCOUNTS.map(u=>u.email),...state.users.map(u=>u.email)];
+    const target=emails.map(e=>demoUserRecord(state,e)).find(u=>String(u.id)===String(seg[3]));
+    if(!target)throw demoErr("User not found",404);
+    if(!["student","instructor","admin"].includes(body.role))throw demoErr("Invalid role");
+    state.roleOverrides[target.email]=body.role;save();
+    return{user:demoPublic(demoUserRecord(state,target.email))};}
+  if(route==="admin/transactions"){needRole("admin");return{transactions:state.transactions};}
+  if(route==="admin/certificates"){needRole("admin");
+    return{certificates:state.certificates.map(c=>({...c,name:c.studentName}))};}
+  if(route==="admin/announcements"&&method==="POST"){needRole("admin");
+    const ann={id:Date.now(),title:String(body.title||""),body:String(body.body||""),createdAt:new Date().toISOString()};
+    state.announcements.unshift(ann);save();return{announcement:ann};}
+  if(route==="instructor/courses"){needRole("instructor","admin");
+    return{courses:courses.slice(0,8).map(demoSummary)};}
+  if(route==="instructor/submissions"){needRole("instructor","admin");
+    return{submissions:state.submissions};}
+  if(seg[1]==="instructor"&&seg[2]==="submissions"&&seg[4]==="feedback"){
+    needRole("instructor","admin");
+    const sub=state.submissions.find(s=>String(s.id)===String(seg[3]));
+    if(!sub)throw demoErr("Submission not found",404);
+    sub.feedback=String(body.feedback||"");sub.grade=String(body.grade||"");
+    demoNotify(state,sub.email,"Instructor feedback (demo)","Feedback on your "+sub.courseTitle+" project.");
+    save();return{submission:sub,message:"Feedback sent (demo)."};
+  }
+  throw demoErr("This action is not available in demo mode — it works on the full server deployment.",501);
+}
+window.downloadDemoNotes=async lessonId=>{
+  const data=await loadDemoData();const state=demoState();
+  for(const c of demoCourses(state,data)){const l=demoLessons(c).find(x=>String(x.id)===String(lessonId));
+    if(l){const blob=new Blob(["AfriTech Academy (demo notes)\n"+c.title+"\n"+l.moduleTitle+" — "+l.title+"\n\n"+(l.content||"")],{type:"text/plain"});
+      const a=document.createElement("a");a.href=URL.createObjectURL(blob);
+      a.download=l.title.replace(/[^a-z0-9]+/gi,"-")+"-notes.txt";a.click();URL.revokeObjectURL(a.href);return;}}
+  toast("Notes not found in demo data.",true);
+};
+window.downloadDemoCert=certId=>{
+  const state=demoState();const cert=state.certificates.find(c=>c.certId===certId);
+  if(!cert)return toast("Certificate not found in this browser's demo data.",true);
+  const blob=new Blob(["AfriTech Academy — Certificate of Completion (DEMO)\n\n"+
+    "This certifies that "+cert.studentName+" has successfully completed "+cert.courseTitle+".\n"+
+    "Certificate ID: "+cert.certId+"\nIssued: "+String(cert.issuedAt).slice(0,10)+"\n"+
+    "Verify (in this browser's demo): #/verify/"+cert.certId+"\n"+
+    "Demo certificate issued locally on GitHub Pages; official certificates are issued by the server deployment."],
+    {type:"text/plain"});
+  const a=document.createElement("a");a.href=URL.createObjectURL(blob);
+  a.download=cert.certId+"-demo-certificate.txt";a.click();URL.revokeObjectURL(a.href);
+};
 async function api(path,opts={}){
-  const res=await fetch(path,{headers:{"Content-Type":"application/json",...(opts.headers||{})},credentials:"same-origin",...opts,
-    body:opts.body&&typeof opts.body!=="string"?JSON.stringify(opts.body):opts.body});
-  let data={}; try{data=await res.json();}catch(e){/* non-JSON */}
-  if(!res.ok){const err=new Error(data.message||data.error||("Request failed ("+res.status+")"));err.status=res.status;err.data=data;throw err;}
-  return data;
+  if(demoMode)return demoApi(path,opts);
+  let res;
+  try{
+    res=await fetch(path,{headers:{"Content-Type":"application/json",...(opts.headers||{})},credentials:"same-origin",...opts,
+      body:opts.body&&typeof opts.body!=="string"?JSON.stringify(opts.body):opts.body});
+  }catch(networkError){
+    if(apiAlive)throw new Error("Network error — check your connection and try again.");
+    return demoApi(path,opts);
+  }
+  const text=await res.text();
+  let data=null;try{data=JSON.parse(text);}catch(e){/* non-JSON (e.g. GitHub Pages 404 page) */}
+  if(res.ok&&data!==null){apiAlive=true;return data;}
+  if(!apiAlive&&(data===null||res.status===404||res.status===405||res.status===501))
+    return demoApi(path,opts);
+  const err=new Error((data&&(data.message||data.error))||("Request failed ("+res.status+")"));
+  err.status=res.status;err.data=data||{};throw err;
 }
 function toast(msg,err){const t=document.createElement("div");t.className="toast"+(err?" err":"");t.textContent=msg;$("#toastRoot").append(t);setTimeout(()=>t.remove(),4500);}
 function loading(){app.innerHTML=`<section class="section"><div class="wrap"><div class="grid" aria-label="Loading"><div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div></div></div></section>`;}
@@ -218,7 +679,7 @@ async function viewLearn(slug,lessonId){
           :`<div class="video-empty"><div><div style="font-size:2.6rem">🎬</div><h3>Video to be added</h3><p>The video for this lesson hasn't been published yet. The written lesson below is complete — keep learning.</p></div></div>`}
         <div class="row mt">
           <button class="btn" id="doneBtn">✓ Mark lesson complete</button>
-          <a class="btn ghost" href="/api/lessons/${encodeURIComponent(lessonId)}/notes.pdf" target="_blank" rel="noopener">⬇ Download notes (PDF)</a>
+          ${demoMode?`<button class="btn ghost" onclick="downloadDemoNotes('${esc(lessonId)}')">⬇ Download notes (demo .txt)</button>`:`<a class="btn ghost" href="/api/lessons/${encodeURIComponent(lessonId)}/notes.pdf" target="_blank" rel="noopener">⬇ Download notes (PDF)</a>`}
           ${prev?`<a class="btn ghost" href="#/learn/${encodeURIComponent(slug)}/${prev.id}">← Previous</a>`:""}
           ${next?`<a class="btn ghost" href="#/learn/${encodeURIComponent(slug)}/${next.id}">Next lesson →</a>`:""}
         </div>
@@ -247,7 +708,7 @@ async function renderQuiz(slug){const el=$("#tabBody");if(!el)return;el.innerHTM
       ${(q.options||q.choices||[]).map((o,j)=>`<label style="font-weight:500"><input type="radio" name="q${i}" value="${j}" required style="width:auto"> ${esc(typeof o==="object"?o.text:o)}</label>`).join("")}</fieldset>`).join("")}
     <button class="btn gold" type="submit">Submit quiz</button><div id="quizOut"></div></form>`;
     $("#quizForm").onsubmit=async e=>{e.preventDefault();if(!requireAuth())return;
-      const answers=qs.map((_,i)=>Number(new FormData(e.target).get("q"+i)));
+      const fd=new FormData(e.target);const answers={};qs.forEach((q,i)=>{answers[q.id??i]=Number(fd.get("q"+i));});
       try{const r=await api("/api/courses/"+encodeURIComponent(slug)+"/quiz/submit",{method:"POST",body:{answers}});
         $("#quizOut").innerHTML=`<div class="notice mt"><strong>${r.passed?"✅ Passed":"Keep going"}</strong> — score: ${esc(r.score??"—")}${r.total?"/"+esc(r.total):""}${r.message?"<br>"+esc(r.message):""}</div>`;
         toast(r.passed?"Quiz passed!":"Quiz submitted.");
@@ -314,7 +775,7 @@ function viewPrivacy(){page("Privacy",`<p class="muted">Last updated: ${new Date
 /* ---------- auth views ---------- */
 function authCard(title,inner,foot){app.innerHTML=`<section class="section"><div class="form-card"><p class="eyebrow">AfriTech Academy</p><h1 style="font-size:2rem">${title}</h1>${inner}<p class="muted mt">${foot}</p></div></section>`;}
 function viewLogin(){if(currentUser){location.hash="#/dashboard";return;}
-  authCard("Welcome back",`<form id="loginForm"><label for="email">Email</label><input id="email" type="email" required autocomplete="email">
+  authCard("Welcome back",`${demoMode?`<div class="notice sandbox"><strong>Demo mode:</strong> log in with <strong>student@afritech.academy / Student123!</strong> (or instructor@ / Instructor123!, admin@ / Admin123!), or register a local demo account.</div>`:""}<form id="loginForm"><label for="email">Email</label><input id="email" type="email" required autocomplete="email">
   <label for="password">Password</label><input id="password" type="password" required autocomplete="current-password">
   <p class="mt"><button class="btn gold" style="width:100%" type="submit">Log in</button></p>
   <p><a href="#/forgot">Forgot your password?</a></p></form>`,`New here? <a href="#/register">Create a free account</a>`);
@@ -367,12 +828,12 @@ async function viewDashboard(){if(!requireAuth())return;loading();
     if(d.status==="rejected")throw d.reason;
     const dash=d.value,enrolled=dash.enrolled||[],wish=dash.wishlist||[],notes=dash.notifications||[],stats=dash.stats||{};
     const myCerts=(certs.status==="fulfilled"?(certs.value.certificates||certs.value):null)||dash.certificates||[];
-    const transactions=tx.status==="fulfilled"?(tx.value.transactions||[]):[];
+    const transactions=tx.status==="fulfilled"?(tx.value.transactions||tx.value.payments||[]):[];
     app.innerHTML=`<section class="section"><div class="wrap">
     <p class="eyebrow">My learning</p><h1 style="font-size:2.4rem">Karibu, ${esc(currentUser.name||"learner")} 👋</h1>
     <div class="stat-grid mb">
       <div class="card"><div class="stat">${esc(stats.enrolledCount??enrolled.length)}</div><p class="muted">Courses enrolled</p></div>
-      <div class="card"><div class="stat">${esc(stats.completedCount??enrolled.filter(e=>pct(e.progress)>=100).length)}</div><p class="muted">Courses completed</p></div>
+      <div class="card"><div class="stat">${esc(stats.completedCount??stats.completedCourses??enrolled.filter(e=>pct(e.progress)>=100).length)}</div><p class="muted">Courses completed</p></div>
       <div class="card"><div class="stat">${esc(stats.certificatesCount??myCerts.length)}</div><p class="muted">Certificates</p></div>
       <div class="card"><div class="stat">${esc(stats.lessonsCompleted??"—")}</div><p class="muted">Lessons completed</p></div></div>
     ${notes.length?`<h2>Notifications</h2>${notes.map(n=>`<div class="notice"><strong>${esc(n.title||"Update")}</strong><br>${esc(n.body||n.message||"")} <span class="field-note">${fmtDate(n.createdAt)}</span></div>`).join("")}`:""}
@@ -383,9 +844,9 @@ async function viewDashboard(){if(!requireAuth())return;loading();
     <h2 class="mt">Wishlist</h2>
     ${wish.length?`<div class="grid">${wish.map(w=>courseCard(w.course||w)).join("")}</div>`:empty("Wishlist is empty","Tap “Add to wishlist” on any course to save it here.")}
     <h2 class="mt">My certificates</h2>
-    ${myCerts.length?myCerts.map(c=>{const cid=c.id||c.certId;return `<div class="card cert-card mb"><img src="/api/certificates/${encodeURIComponent(cid)}/qr.png" alt="QR code for certificate ${esc(cid)}" loading="lazy">
+    ${myCerts.length?myCerts.map(c=>{const cid=c.id||c.certId;return `<div class="card cert-card mb">${demoMode?`<div style="font-size:3rem" aria-hidden="true">🏅</div>`:`<img src="/api/certificates/${encodeURIComponent(cid)}/qr.png" alt="QR code for certificate ${esc(cid)}" loading="lazy">`}
       <div><h3>🏅 ${esc(c.courseTitle||c.course||"Course certificate")}</h3><p class="muted">ID: ${esc(cid)} · Issued ${fmtDate(c.issuedAt||c.createdAt)}</p>
-      <div class="row"><a class="btn small gold" href="/api/certificates/${encodeURIComponent(cid)}/pdf" target="_blank" rel="noopener">⬇ Download PDF</a>
+      <div class="row">${demoMode?`<button class="btn small gold" onclick="downloadDemoCert('${esc(cid)}')">⬇ Download certificate (demo)</button>`:`<a class="btn small gold" href="/api/certificates/${encodeURIComponent(cid)}/pdf" target="_blank" rel="noopener">⬇ Download PDF</a>`}
       <a class="btn small ghost" href="#/verify/${encodeURIComponent(cid)}">Verify</a></div></div></div>`;}).join("")
       :empty("No certificates yet","Complete a course — lessons, quiz and project — to earn your first certificate.")}
     <h2 class="mt">Transactions</h2>

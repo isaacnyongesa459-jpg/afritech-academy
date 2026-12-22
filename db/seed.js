@@ -632,4 +632,4 @@ function seed(db) {
   return counts;
 }
 
-module.exports = { seed, COURSES, CATALOGUE };
+module.exports = { seed, COURSES, CATALOGUE, ANNOUNCEMENTS };

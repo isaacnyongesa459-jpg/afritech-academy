@@ -81,3 +81,5 @@ table{width:100%;border-collapse:collapse;background:var(--surface);border-radiu
 .main-nav{display:none;width:100%;flex-direction:column;order:3;padding:.6rem 0}.main-nav.open{display:flex}.nav-toggle{display:block;margin-left:auto}.header-actions{margin-left:auto}.nav-toggle{margin-left:0}
 .hero-search{flex-direction:column}}
 @media(max-width:520px){.toolbar{grid-template-columns:1fr}.footer-grid{grid-template-columns:1fr}.auth-actions .btn{padding:.5rem .8rem}}
+.demo-banner{background:#fef3c7;color:#78350f;border-bottom:2px solid var(--gold);padding:.65rem 1rem;text-align:center;font-size:.92rem}
+html[data-theme=dark] .demo-banner{background:#3a2a08;color:#fde68a}
